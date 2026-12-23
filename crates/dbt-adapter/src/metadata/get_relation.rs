@@ -5,26 +5,27 @@ use std::sync::Arc;
 use arrow::array::{Array as _, StringArray};
 use dbt_adapter_core::AdapterType;
 use dbt_adapter_engine::cow::uppercase;
-use dbt_adapter_sql::ident::{Ident, escape_string_literal};
+use dbt_adapter_sql::join_dotted;
+use dbt_adapter_sql::literal::escape_string_literal;
 use dbt_adbc::QueryCtx;
 use dbt_common::tracing::dbt_emit::emit_warn_log_message;
 use dbt_common::{AdapterError, AdapterErrorKind, AdapterResult, ErrorCode};
-use dbt_schemas::dbt_types::RelationType;
 use dbt_schemas::schemas::common::normalize_quote;
 use dbt_schemas::schemas::relations::base::{BaseRelation, Policy, TableFormat};
+use dbt_schemas_core::dbt_types::RelationType;
 use minijinja::State;
 
 use crate::adapter::adapter_impl::AdapterImpl;
-use crate::errors::adbc_error_to_adapter_error;
 use crate::formatter::SqlLiteralFormatter;
 use crate::metadata::bigquery;
 use crate::metadata::bigquery::is_bigquery_not_found_error;
+use crate::metadata::databricks::databricks_metadata_value;
 use crate::metadata::databricks::describe_table::DatabricksTableMetadata;
-use crate::metadata::databricks::{databricks_metadata_value, databricks_query_identifier};
 use crate::metadata::{snowflake, try_canonicalize_bool_column_field};
 use crate::relation::Relation;
 use crate::relation::databricks::is_shallow_clone_type;
 use crate::relation::do_create_relation;
+use dbt_adapter_engine::error::adbc_error_to_adapter_error;
 use dbt_adapter_engine::record_batch::RecordBatchExt;
 use dbt_common::cancellation::CancellationToken;
 
@@ -74,9 +75,11 @@ pub fn get_relation(
         AdapterType::Spark => spark_get_relation(
             adapter, state, ctx, conn, database, schema, identifier, token,
         ),
-        AdapterType::DuckDB | AdapterType::LakeCompute => duckdb_get_relation(
-            adapter, state, ctx, conn, database, schema, identifier, token,
-        ),
+        AdapterType::DuckDB | AdapterType::LakeCompute | AdapterType::MotherDuck => {
+            duckdb_get_relation(
+                adapter, state, ctx, conn, database, schema, identifier, token,
+            )
+        }
         AdapterType::Fabric => fabric_get_relation(
             adapter, state, ctx, conn, database, schema, identifier, token,
         ),
@@ -112,7 +115,8 @@ pub(crate) fn relation_from_routines_batch(
     let string_array = column.as_any().downcast_ref::<StringArray>().unwrap();
     let relation_type_name = uppercase(string_array.value(0).into());
     let relation_type =
-        RelationType::from_adapter_type(adapter.adapter_type(), relation_type_name.as_ref());
+        RelationType::from_adapter_type(adapter.adapter_type(), relation_type_name.as_ref())
+            .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
 
     Ok(Some(
         Relation::new(
@@ -304,7 +308,8 @@ fn bigquery_get_relation_via_adbc(
         )
     })?;
 
-    let relation_type = RelationType::from_adapter_type(AdapterType::Bigquery, relation_type_name);
+    let relation_type = RelationType::from_adapter_type(AdapterType::Bigquery, relation_type_name)
+        .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
 
     let mut relation = Box::new(
         Relation::new(
@@ -385,7 +390,8 @@ fn bigquery_get_relation(
     let string_array = batch.column_values::<StringArray>("table_type")?;
 
     let relation_type_name = uppercase(string_array.value(0).into());
-    let relation_type = RelationType::from_adapter_type(AdapterType::Bigquery, &relation_type_name);
+    let relation_type = RelationType::from_adapter_type(AdapterType::Bigquery, &relation_type_name)
+        .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?;
 
     let mut relation = Box::new(
         Relation::new(
@@ -455,7 +461,8 @@ fn parse_describe_table_extended(
     }
 
     let relation_type = match type_str.as_deref() {
-        Some(t) => RelationType::from_adapter_type(adapter_type, t),
+        Some(t) => RelationType::from_adapter_type(adapter_type, t)
+            .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?,
         None => RelationType::Table,
     };
     let is_delta = provider_str.as_deref() == Some("delta");
@@ -524,22 +531,15 @@ fn spark_get_relation_sql(
     identifier: &str,
     quoting: dbt_schemas::schemas::common::ResolvedQuoting,
 ) -> String {
-    let render = |value: &str, quote: bool| {
-        if quote {
-            dbt_adapter_sql::ident::quote_identifier(value, AdapterType::Spark)
-        } else {
-            Ident::new(value, AdapterType::Spark)
-                .display(AdapterType::Spark)
-                .to_string()
-        }
-    };
+    use dbt_adapter_sql::ident::spark::Ident;
+
     let mut parts = Vec::with_capacity(3);
     if !database.is_empty() {
-        parts.push(render(database, quoting.database));
+        parts.push(Ident::from_string(database, quoting.database));
     }
-    parts.push(render(schema, quoting.schema));
-    parts.push(render(identifier, quoting.identifier));
-    format!("DESCRIBE TABLE EXTENDED {}", parts.join("."))
+    parts.push(Ident::from_string(schema, quoting.schema));
+    parts.push(Ident::from_string(identifier, quoting.identifier));
+    format!("DESCRIBE TABLE EXTENDED {}", join_dotted(parts.iter()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -554,68 +554,27 @@ fn databricks_get_relation(
     token: CancellationToken,
 ) -> AdapterResult<Option<Box<dyn BaseRelation>>> {
     use crate::metadata::MetadataProcessor as _;
-    use crate::metadata::databricks::DatabricksMetadataAdapter;
-    use crate::metadata::databricks::version::EngineVersion;
-    use crate::relation::databricks::{INFORMATION_SCHEMA_SCHEMA, SYSTEM_DATABASE};
+    use dbt_adapter_sql::ident::databricks;
 
-    // This function is only called when full metadata is needed. See https://github.com/databricks/dbt-databricks/blob/822b105b15e644676d9e1f47cbfd765cd4c1541f/dbt/adapters/databricks/impl.py#L418
-
-    let query_catalog = databricks_query_identifier(database, adapter.quoting().database);
-    let query_schema = databricks_query_identifier(schema, adapter.quoting().schema);
-    let query_identifier = databricks_query_identifier(identifier, adapter.quoting().identifier);
-
-    // Determine whether `DESCRIBE TABLE EXTENDED ... AS JSON` is supported.
-    // This mirrors the safety checks in list_relations_schemas_inner:
-    // - External system tables (system.information_schema.*) don't support AS JSON
-    // - DBR versions < 16.2 don't support AS JSON
-    // - Spark adapter: skip version check (no DBR version concept)
-    // See also: https://github.com/databricks/dbt-databricks/blob/822b105b15e644676d9e1f47cbfd765cd4c1541f/dbt/adapters/databricks/impl.py#L423
-    let dbr_version = match adapter.adapter_type() {
-        AdapterType::Spark => None,
-        AdapterType::Databricks => Some(DatabricksMetadataAdapter::get_engine_version(
-            adapter,
-            ctx,
-            conn,
-            token.clone(),
-        )?),
-        _ => unreachable!(),
-    };
-
-    let is_external_system = database.eq_ignore_ascii_case(SYSTEM_DATABASE)
-        && schema.eq_ignore_ascii_case(INFORMATION_SCHEMA_SCHEMA);
-
-    let as_json_unsupported = is_external_system
-        || dbr_version
-            .map(|v| v < EngineVersion::Full(16, 2))
-            .unwrap_or(false);
-
-    let fqn = if database.is_empty() {
-        format!("{query_schema}.{query_identifier}")
-    } else {
-        format!("{query_catalog}.{query_schema}.{query_identifier}")
-    };
-
-    let sql = if as_json_unsupported {
-        format!("DESCRIBE TABLE EXTENDED {fqn}")
-    } else {
-        format!("DESCRIBE TABLE EXTENDED {fqn} AS JSON")
-    };
-
-    let batch = adapter
-        .engine()
-        .execute(Some(state), conn.as_mut(), ctx, &sql, token.clone());
-    if let Err(e) = &batch
-        && (e.to_string().contains("cannot be found")
-            || e.to_string().contains("TABLE_OR_VIEW_NOT_FOUND"))
-    {
+    let query_catalog = databricks::Ident::from_string(database, adapter.quoting().database);
+    let Some((batch, used_plain_describe)) = super::databricks::describe_relation_batch(
+        adapter,
+        state,
+        ctx,
+        conn,
+        database,
+        schema,
+        identifier,
+        token.clone(),
+    )?
+    else {
         return Ok(None);
-    }
-    let batch = batch?;
+    };
     if batch.num_rows() == 0 {
         return Ok(None);
     }
 
-    let (relation_type, is_delta, table_format, metadata) = if as_json_unsupported {
+    let (relation_type, is_delta, table_format, metadata) = if used_plain_describe {
         let (relation_type, is_delta, _, table_format, metadata_map) =
             parse_describe_table_extended(adapter.adapter_type(), &batch)?;
         (
@@ -629,10 +588,10 @@ fn databricks_get_relation(
         let json_metadata = DatabricksTableMetadata::from_record_batch(Arc::new(batch))?;
         let is_delta = json_metadata.provider.as_deref() == Some("delta");
         let table_format = table_format_from_provider(json_metadata.provider.as_deref());
-        let relation_type = Some(RelationType::from_adapter_type(
-            adapter.adapter_type(),
-            &json_metadata.type_,
-        ));
+        let relation_type = Some(
+            RelationType::from_adapter_type(adapter.adapter_type(), &json_metadata.type_)
+                .map_err(|e| AdapterError::new(AdapterErrorKind::Internal, e.to_string()))?,
+        );
         (
             relation_type,
             is_delta,
@@ -727,7 +686,7 @@ fn databricks_is_shallow_clone(
     database: &str,
     schema: &str,
     identifier: &str,
-    query_catalog: &str,
+    query_catalog: &dbt_adapter_sql::ident::databricks::Ident,
     token: CancellationToken,
 ) -> bool {
     let lookup = match do_create_relation(
@@ -777,7 +736,11 @@ fn databricks_is_shallow_clone(
     }
 }
 
-fn databricks_shallow_clone_sql(query_catalog: &str, schema: &str, identifier: &str) -> String {
+fn databricks_shallow_clone_sql(
+    query_catalog: &dbt_adapter_sql::ident::databricks::Ident,
+    schema: &str,
+    identifier: &str,
+) -> String {
     let schema = databricks_metadata_value(schema);
     let identifier = databricks_metadata_value(identifier);
     format!(
@@ -1069,19 +1032,19 @@ fn duckdb_get_relation(
         // attached-catalog tables. A targeted DESCRIBE is the narrow fallback:
         // it reuses the normal relation construction after proving the table
         // exists, without enabling broad schema listing for these catalogs.
-        let quote = |id: &str| dbt_adapter_sql::ident::quote_identifier(id, AdapterType::DuckDB);
+        use dbt_adapter_sql::ident::duckdb::Ident;
+
         let (probe_schema, probe_identifier) = crate::metadata::duckdb::probe_relation_parts(
             adapter.adapter_type(),
             (schema, identifier),
             (query_schema.as_str(), query_identifier.as_str()),
         );
-        let relation_name = format!(
-            "{}.{}.{}",
-            quote(database),
-            quote(probe_schema),
-            quote(probe_identifier),
+        let sql = format!(
+            "DESCRIBE {}.{}.{}",
+            Ident::from_unquoted(database),
+            Ident::from_unquoted(probe_schema),
+            Ident::from_unquoted(probe_identifier),
         );
-        let sql = format!("DESCRIBE {relation_name}");
         let result = adapter
             .engine()
             .execute(Some(state), conn.as_mut(), ctx, &sql, token);
@@ -1111,18 +1074,37 @@ fn duckdb_get_relation(
         }
     }
 
-    // Query INFORMATION_SCHEMA.TABLES for relation metadata
-    // DuckDB's table_type values: BASE TABLE, VIEW, LOCAL TEMPORARY
-    let sql = format!(
-        r#"
+    let sql = match adapter.adapter_type() {
+        // The MotherDuck endpoint runs DuckDB SQL but its information_schema is
+        // PostgreSQL-shaped, so look up from DuckDB's catalog functions instead.
+        AdapterType::MotherDuck => {
+            use crate::metadata::duckdb::{motherduck_database_and, motherduck_name_eq};
+            let quoting = adapter.quoting();
+            let schema_filter = motherduck_name_eq("schema_name", &query_schema, quoting.schema);
+            let table_filter =
+                motherduck_name_eq("table_name", &query_identifier, quoting.identifier);
+            let view_filter =
+                motherduck_name_eq("view_name", &query_identifier, quoting.identifier);
+            let database_filter = motherduck_database_and(database);
+            format!(
+                "SELECT 'BASE TABLE' AS type FROM duckdb_tables() \
+                 WHERE {schema_filter} AND {table_filter}{database_filter} UNION ALL \
+                 SELECT 'VIEW' AS type FROM duckdb_views() \
+                 WHERE {schema_filter} AND {view_filter}{database_filter}",
+            )
+        }
+        // DuckDB's table_type values: BASE TABLE, VIEW, LOCAL TEMPORARY
+        _ => format!(
+            r#"
             SELECT table_type as type
             FROM information_schema.tables
             WHERE table_schema = '{}'
               AND table_name = '{}'
         "#,
-        escape_string_literal(&query_schema, AdapterType::DuckDB),
-        escape_string_literal(&query_identifier, AdapterType::DuckDB),
-    );
+            escape_string_literal(&query_schema, AdapterType::DuckDB),
+            escape_string_literal(&query_identifier, AdapterType::DuckDB),
+        ),
+    };
 
     let batch = adapter
         .engine()
@@ -1317,7 +1299,11 @@ mod tests {
 
     #[test]
     fn databricks_shallow_clone_sql_escapes_metadata_values() {
-        let sql = databricks_shallow_clone_sql("`catalog`", "SCHEMA'", "TABLE\\");
+        let sql = databricks_shallow_clone_sql(
+            &dbt_adapter_sql::ident::databricks::Ident::from_unquoted("catalog"),
+            "SCHEMA'",
+            "TABLE\\",
+        );
         assert!(sql.contains("table_schema = decode(unhex('736368656D6127'), 'UTF-8')"));
         assert!(sql.contains("table_name = decode(unhex('7461626C655C'), 'UTF-8')"));
         assert_eq!(

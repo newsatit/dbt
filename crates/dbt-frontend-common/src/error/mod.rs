@@ -39,6 +39,8 @@ mod name_candidate;
 
 use std::backtrace::Backtrace;
 
+use dbt_proc_macros::DebugNoInline;
+
 pub use code_location::CodeLocation;
 pub use codes::ErrorCode;
 pub use name_candidate::NameCandidate;
@@ -433,7 +435,9 @@ impl FrontendError {
     }
 }
 
-use dbt_antlr4::errors::ANTLRError;
+use dbt_antlr_runtime::errors::{
+    ANTLRError, ANTLRErrorKind, ArenaAllocationLimitExceededError, NestingLimitExceededError,
+};
 
 /// A column a name might have meant, for the candidates an error lists: the
 /// column's name and the name parts of the relation it belongs to (empty
@@ -570,7 +574,7 @@ impl DatafusionError {
     }
 }
 
-#[derive(Debug)]
+#[derive(DebugNoInline)]
 #[non_exhaustive]
 pub enum WrappedError {
     Frontend(FrontendError),
@@ -586,6 +590,7 @@ pub enum WrappedError {
 }
 
 impl std::fmt::Display for WrappedError {
+    #[inline(never)]
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             WrappedError::Antlr(e) => write!(f, "{e}"),
@@ -636,6 +641,7 @@ pub struct InternalError {
 }
 
 impl std::fmt::Display for InternalError {
+    #[inline(never)]
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         #[allow(unreachable_patterns)] // Note: this shouldn't be necessary because of
         // the #[non_exhaustive] attribute
@@ -789,6 +795,32 @@ impl From<ANTLRError> for InternalError {
 impl From<ANTLRError> for Box<InternalError> {
     fn from(e: ANTLRError) -> Self {
         Box::new(e.into())
+    }
+}
+
+/// The error code for an error of the ANTLR runtime.
+pub fn antlr_error_code(e: &ANTLRError) -> ErrorCode {
+    match &*e.0 {
+        ANTLRErrorKind::FallThrough(inner) if inner.is::<NestingLimitExceededError>() => {
+            ErrorCode::RecursionDepthLimitExceeded
+        }
+        ANTLRErrorKind::FallThrough(inner) if inner.is::<ArenaAllocationLimitExceededError>() => {
+            ErrorCode::ASTSizeLimitExceeded
+        }
+        _ => ErrorCode::AntlrError,
+    }
+}
+
+/// Lets a function that returns a [FrontendResult] start with
+/// `dbt_antlr_runtime::check_thread_stack!`, which fails with an [ANTLRError]
+/// when the thread stack cannot grow more.
+impl From<ANTLRError> for Box<FrontendError> {
+    fn from(e: ANTLRError) -> Self {
+        Box::new(FrontendError::new(
+            antlr_error_code(&e),
+            CodeLocation::default(),
+            e.to_string(),
+        ))
     }
 }
 

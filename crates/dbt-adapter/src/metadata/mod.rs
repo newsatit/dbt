@@ -6,15 +6,12 @@ use std::{
 };
 
 use crate::connection::{ConnectionGuard, DynConnectionFactory};
-use crate::{
-    AdapterResult, AdapterType,
-    errors::{AdapterError, AdapterErrorKind},
-    sql_types::TypeOps,
-};
+use crate::{AdapterResult, AdapterType, sql_types::TypeOps};
 use arrow::array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use chrono::{DateTime, Utc};
 use dbt_adapter_engine::MapReduce;
+use dbt_adapter_engine::error::{AdapterError, AdapterErrorKind};
 use dbt_common::AsyncAdapterResult;
 use dbt_common::cancellation::{Cancellable, CancellationToken};
 use dbt_schemas::schemas::{dbt_catalogs::DbtCatalogsView, relations::base::BaseRelation};
@@ -140,12 +137,14 @@ pub(crate) mod redshift;
 pub(crate) mod salesforce;
 pub mod snowflake; // XXX: temporarily pub before the refactor is complete
 pub(crate) mod spark;
+pub(crate) mod stage_listing;
 pub(crate) mod view_definition;
 
 // Re-export `metadata_adapter` symbols
 // NOTE: this is temporary until all the metadata-releated code
 // is verticalized and moved to the metadata module.
 pub use metadata_adapter::*;
+pub use stage_listing::StageListing;
 pub use view_definition::{ViewDefinition, ViewDefinitionFetchResult};
 
 /// The canonical list of BigQuery pseudocolumns (queryable columns absent from
@@ -213,14 +212,20 @@ impl From<&dyn BaseRelation> for CatalogAndSchema {
         let rendered_catalog = if resolved_catalog.is_empty() {
             "".to_string()
         } else {
-            relation.quoted(&resolved_catalog)
+            relation
+                .quoted(&resolved_catalog)
+                .display(relation.adapter_type())
+                .to_string()
         };
 
         let resolved_schema = relation.schema_as_resolved_str().unwrap_or_default();
         let rendered_schema = if resolved_schema.is_empty() {
             "".to_string()
         } else {
-            relation.quoted(&resolved_schema)
+            relation
+                .quoted(&resolved_schema)
+                .display(relation.adapter_type())
+                .to_string()
         };
 
         Self {
@@ -248,6 +253,9 @@ impl From<&Arc<dyn BaseRelation>> for CatalogAndSchema {
 pub struct MetadataFreshness {
     pub last_altered: DateTime<Utc>,
     pub is_view: bool,
+    /// The warehouse's own object type (e.g. Snowflake `TABLE_TYPE`), when the
+    /// adapter reports it. Interpreted by the adapter, never compared across adapters.
+    pub object_type: Option<String>,
 }
 
 /// Per-source freshness override. Mirrors the dbt-core plugin's `loaded_at_query` /
@@ -269,6 +277,11 @@ pub enum FreshnessOverride {
 }
 
 impl MetadataFreshness {
+    pub fn with_object_type(mut self, object_type: Option<String>) -> Self {
+        self.object_type = object_type;
+        self
+    }
+
     /// Create from seconds
     pub fn from_secs(timestamp: i64, is_view: bool) -> AdapterResult<Self> {
         let last_altered = DateTime::from_timestamp(timestamp, 0).ok_or_else(|| {
@@ -281,6 +294,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 
@@ -296,6 +310,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 
@@ -311,6 +326,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 
@@ -321,6 +337,7 @@ impl MetadataFreshness {
         Ok(Self {
             last_altered,
             is_view,
+            object_type: None,
         })
     }
 }
@@ -446,8 +463,9 @@ pub fn build_relation_clauses(
         let (input_schema, database, input_table) = get_input_schema_database_and_table(relation)?;
         let adapter_type = relation.adapter_type();
         let input_schema =
-            dbt_adapter_sql::ident::escape_string_literal(&input_schema, adapter_type);
-        let input_table = dbt_adapter_sql::ident::escape_string_literal(&input_table, adapter_type);
+            dbt_adapter_sql::literal::escape_string_literal(&input_schema, adapter_type);
+        let input_table =
+            dbt_adapter_sql::literal::escape_string_literal(&input_table, adapter_type);
 
         where_clauses_by_database
             .entry(database.as_ref().to_owned())
